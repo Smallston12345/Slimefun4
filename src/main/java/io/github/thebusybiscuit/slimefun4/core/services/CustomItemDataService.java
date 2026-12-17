@@ -97,11 +97,17 @@ public class CustomItemDataService implements Keyed {
      * @return An {@link Optional} describing the result
      */
     public @Nonnull Optional<String> getItemData(@Nullable ItemStack item) {
-        if (item == null || item.getType() == Material.AIR || !item.hasItemMeta()) {
+        if (item == null || item.getType() == Material.AIR) {
             return Optional.empty();
         }
 
-        return getItemData(item.getItemMeta());
+        /*
+         * Read through the read-only PDC view instead of hasItemMeta() + getItemMeta().
+         * Both of those copy the whole ItemMeta (re-parsing every PDC key on the item),
+         * which is very expensive for items carrying data from many plugins and this
+         * method is called from a lot of hot event listeners.
+         */
+        return Optional.ofNullable(item.getPersistentDataContainer().get(namespacedKey, PersistentDataType.STRING));
     }
 
     /**

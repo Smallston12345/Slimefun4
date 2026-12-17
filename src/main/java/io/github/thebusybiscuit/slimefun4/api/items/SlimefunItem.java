@@ -803,15 +803,10 @@ public class SlimefunItem implements Placeable {
             return getId().equals(stack.getItemId());
         }
 
-        if (item.hasItemMeta()) {
-            Optional<String> itemId = Slimefun.getItemDataService().getItemData(item);
+        // getItemData already handles items without meta, avoid copying the ItemMeta here
+        Optional<String> itemId = Slimefun.getItemDataService().getItemData(item);
 
-            if (itemId.isPresent()) {
-                return getId().equals(itemId.get());
-            }
-        }
-
-        return false;
+        return itemId.isPresent() && getId().equals(itemId.get());
     }
 
     /**

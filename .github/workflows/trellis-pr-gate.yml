@@ -1,0 +1,174 @@
+name: Trellis PR Gate
+
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: trellis-pr-gate-${{ github.event.pull_request.number }}
+  queue: max
+
+jobs:
+  trellis-pr-gate:
+    if: github.event.pull_request.user.type != 'Bot' && github.event.pull_request.user.login != 'noraincity-bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check AI disclosure and Trellis records
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BOT_ACCESS_TOKEN: ${{ secrets.BOT_ACCESS_TOKEN }}
+        with:
+          script: |
+            const botLogin = "noraincity-bot";
+            const reviewMarker = "<!-- trellis-pr-gate -->";
+            const removalMarkerPrefix = "<!-- trellis-pr-checkbox-removed:";
+            const reviewMessage = "若使用 AI 工具辅助开发，必须使用 Trellis 完成开发流程的记录";
+            const params = { ...context.repo, pull_number: context.payload.number };
+
+            function isCollaborator(pr) {
+              return pr.author_association === "COLLABORATOR";
+            }
+
+            function readAiCheckbox(body) {
+              const markdown = (body ?? "").replace(/<!--[\s\S]*?(?:-->|$)/g, "");
+              const checkbox = /^ {0,3}[-*+][ \t]+\[([ xX])\][ \t]+我使用了 AI 工具辅助完成了这个提交请求[ \t]*$/;
+              let fence;
+              let unchecked = false;
+
+              for (const line of markdown.split(/\r?\n/)) {
+                const match = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(line);
+                if (match) {
+                  const [, delimiter, suffix] = match;
+                  if (!fence) {
+                    fence = delimiter;
+                  } else if (delimiter.startsWith(fence) && !suffix.trim()) {
+                    fence = undefined;
+                  }
+                  continue;
+                }
+                if (fence) continue;
+                const taskItem = checkbox.exec(line);
+                if (!taskItem) continue;
+                if (taskItem[1] !== " ") return true;
+                unchecked = true;
+              }
+              return unchecked ? false : null;
+            }
+
+            function canCloseForMissingCheckbox(pr) {
+              return pr.state === "open" && !isCollaborator(pr) && readAiCheckbox(pr.body) === null;
+            }
+
+            async function authenticateBot() {
+              const token = process.env.BOT_ACCESS_TOKEN;
+              if (!token) throw new Error("BOT_ACCESS_TOKEN is required for Trellis gate actions.");
+              const bot = getOctokit(token);
+              const { data: account } = await bot.rest.users.getAuthenticated();
+              if (account.login.toLowerCase() !== botLogin) {
+                throw new Error("BOT_ACCESS_TOKEN must authenticate as noraincity-bot.");
+              }
+              return bot;
+            }
+
+            async function closeIfCheckboxRemoved() {
+              const { action, changes, pull_request: editedPr } = context.payload;
+              const removed = action === "edited" && readAiCheckbox(changes?.body?.from) !== null &&
+                editedPr?.body !== undefined && readAiCheckbox(editedPr.body) === null;
+              if (!removed && action !== "reopened") return false;
+
+              const issue = { ...context.repo, issue_number: params.pull_number };
+              const comments = await github.paginate(github.rest.issues.listComments, { ...issue, per_page: 100 });
+              const reminders = comments.filter(comment =>
+                comment.user?.login?.toLowerCase() === botLogin && comment.body?.includes(removalMarkerPrefix)
+              );
+              if (!removed && reminders.length === 0) return false;
+
+              const bot = await authenticateBot();
+              const { data: latest } = await github.rest.pulls.get(params);
+              if (!canCloseForMissingCheckbox(latest)) return true;
+
+              const marker = `${removalMarkerPrefix}${context.runId} -->`;
+              if (removed && !reminders.some(comment => comment.body.includes(marker))) {
+                const mention = latest.user?.login ? `@${latest.user.login} ` : "";
+                await bot.rest.issues.createComment({
+                  ...issue,
+                  body: mention + "PR 描述中的 AI 使用声明复选框已被删除。请恢复「我使用了 AI 工具辅助完成了这个提交请求」复选框后重新打开此 PR。" +
+                    "仅在使用了 AI 工具时勾选。如果无法重新打开，请联系维护者。\n\n" + marker,
+                });
+
+                const { data: beforeClose } = await github.rest.pulls.get(params);
+                if (!canCloseForMissingCheckbox(beforeClose)) return true;
+              }
+
+              await bot.rest.pulls.update({ ...params, state: "closed" });
+              return true;
+            }
+
+            function hasTrellisChanges(pr) {
+              const { execFileSync, spawnSync } = require("node:child_process");
+              const { mkdtempSync, rmSync } = require("node:fs");
+              const { join } = require("node:path");
+              const cwd = mkdtempSync(join(process.env.RUNNER_TEMP, "trellis-gate-"));
+              const { BOT_ACCESS_TOKEN, ...gitEnv } = process.env;
+              const options = { cwd, env: { ...gitEnv, GIT_TERMINAL_PROMPT: "0" } };
+              const remote = process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + ".git";
+
+              // Inspect Git objects in a bare repository without executing pull request code.
+              try {
+                execFileSync("git", ["init", "--bare", "--quiet"], options);
+                execFileSync("git", [
+                  "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--filter=blob:none", remote,
+                  pr.base.sha + ":refs/trellis/base", pr.head.sha + ":refs/trellis/head",
+                ], options);
+                const diff = spawnSync("git", [
+                  "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--no-renames",
+                  "refs/trellis/base...refs/trellis/head", "--", ".trellis/tasks/",
+                ], { ...options, stdio: "inherit" });
+                if (diff.error) throw diff.error;
+                if (diff.status !== 0 && diff.status !== 1) {
+                  throw new Error("Git could not compare the pull request commits.");
+                }
+                return diff.status === 1;
+              } finally {
+                rmSync(cwd, { recursive: true, force: true });
+              }
+            }
+
+            const { data: pr } = await github.rest.pulls.get(params);
+            if (pr.state !== "open") return;
+            const exempt = isCollaborator(pr);
+            const disclosed = exempt ? null : readAiCheckbox(pr.body);
+            if (!exempt && disclosed === null && await closeIfCheckboxRemoved()) return;
+            const needsChanges = disclosed === true && !hasTrellisChanges(pr);
+            const reviews = await github.paginate(github.rest.pulls.listReviews, { ...params, per_page: 100 });
+            const gateReviews = reviews.filter(review =>
+              review.state === "CHANGES_REQUESTED" &&
+              review.user?.login?.toLowerCase() === botLogin &&
+              review.body?.includes(reviewMarker)
+            );
+            if (needsChanges === (gateReviews.length > 0)) return;
+
+            const { data: latest } = await github.rest.pulls.get(params);
+            if (latest.state !== "open" || isCollaborator(latest) !== exempt ||
+                (!exempt && readAiCheckbox(latest.body) !== disclosed) ||
+                latest.head.sha !== pr.head.sha || latest.base.ref !== pr.base.ref) return;
+
+            const bot = await authenticateBot();
+
+            if (needsChanges) {
+              await bot.rest.pulls.createReview({
+                ...params, commit_id: pr.head.sha, event: "REQUEST_CHANGES",
+                body: reviewMessage + "\n\n" + reviewMarker,
+              });
+              return;
+            }
+
+            for (const review of gateReviews) {
+              await bot.rest.pulls.dismissReview({
+                ...params, review_id: review.id, message: "已解除 Trellis 门禁的更改请求。",
+              });
+            }
